@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
 import re
 import sys
@@ -28,23 +30,73 @@ REMIND_EVERY = timedelta(hours=6)       # як часто нагадувати �
 
 INVITE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")   # обмеження Telegram для ?start=
 
+# Кнопки постійної клавіатури: текст кнопки -> команда
+BUTTONS = {
+    "💡 Статус": "/status",
+    "📊 Сьогодні": "/today",
+    "📅 Вчора": "/yesterday",
+    "📈 Тиждень": "/week",
+    "❓ Довідка": "/help",
+    "👥 Підписники": "/users",
+    "🔗 Запрошення": "/invite",
+}
+
+
+def keyboard(owner: bool) -> dict:
+    rows = [["💡 Статус", "📊 Сьогодні"], ["📅 Вчора", "📈 Тиждень"]]
+    if owner:
+        rows.append(["👥 Підписники", "🔗 Запрошення"])
+    rows.append(["❓ Довідка"])
+    return {
+        "keyboard": [[{"text": t} for t in row] for row in rows],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": "Оберіть дію внизу",
+    }
+
+
+REMOVE_KEYBOARD = {"remove_keyboard": True}
+
+# Меню команд Telegram (кнопка «/» біля поля введення)
+MENU_COMMON = [
+    ("status", "Чи є світло зараз"),
+    ("today", "Графік за сьогодні"),
+    ("yesterday", "Графік за вчора"),
+    ("week", "Графік за 7 днів"),
+    ("day", "Графік за день, напр. /day 05.12"),
+    ("help", "Довідка"),
+]
+MENU_SUBSCRIBER = MENU_COMMON + [("stop", "Відписатися від сповіщень")]
+MENU_OWNER = MENU_COMMON + [
+    ("users", "Список підписників"),
+    ("invite", "Посилання-запрошення"),
+    ("remove", "Видалити підписника, напр. /remove 2"),
+]
+
 HELP_COMMANDS = (
     "Я стежу, чи є вдома світло, і пишу, коли воно зникає та з'являється.\n\n"
-    "Команди:\n"
-    "/status: чи є світло зараз\n"
-    "/today: графік за сьогодні\n"
-    "/yesterday: графік за вчора\n"
+    "Кнопки внизу та команди:\n"
+    "💡 Статус (/status): чи є світло зараз і скільки часу\n"
+    "📊 Сьогодні (/today): графік за сьогодні\n"
+    "📅 Вчора (/yesterday): графік за вчора\n"
+    "📈 Тиждень (/week): графік за останні 7 днів\n"
     "/day 05.12: графік за вказаний день (також 2026-12-05)\n"
-    "/week: графік за останні 7 днів\n"
+    "❓ Довідка (/help): ця довідка\n"
 )
-HELP_NOTE = "\nЯ перевіряю повідомлення раз на 5–15 хв, тому відповідь приходить не одразу."
+HELP_NOTE = (
+    "\n⏱ Про затримку: я не працюю постійно, а «прокидаюся» приблизно раз на 5 хв "
+    "(інколи рідше): перевіряю світло і саме тоді читаю нові повідомлення. "
+    "Тому відповідь на кнопку чи команду приходить не одразу, а протягом 5–15 хв. "
+    "Сповіщення про зміну стану приходять так само: час у них означає момент, "
+    "коли зміну помітили, а не точний час вимкнення."
+)
 HELP_SUBSCRIBER = HELP_COMMANDS + "/stop: відписатися від сповіщень\n" + HELP_NOTE
 HELP_OWNER = (
     HELP_COMMANDS
     + "\nКерування підписниками:\n"
-    "/invite: посилання-запрошення для підписки\n"
-    "/users: список підписників\n"
-    "/remove 2: видалити підписника за номером зі списку /users\n"
+    "👥 Підписники (/users): список підписників\n"
+    "🔗 Запрошення (/invite): посилання для підписки\n"
+    "/remove 2: видалити підписника за номером зі списку\n"
     + HELP_NOTE
 )
 PRIVATE_TEXT = (
@@ -116,9 +168,22 @@ class App:
     def log(self, text: str) -> None:
         print(self.clean(text), flush=True)
 
+    def markup(self, chat_id: str) -> dict | None:
+        if chat_id == self.cfg.chat_id:
+            return keyboard(owner=True)
+        if chat_id in self.subs:
+            return keyboard(owner=False)
+        return None
+
+    def msg(self, chat_id: str, text: str, markup: dict | None = None) -> None:
+        self.tg.send_message(text, chat_id, markup or self.markup(chat_id))
+
+    def photo(self, chat_id: str, png: bytes, caption: str) -> None:
+        self.tg.send_photo(png, caption, chat_id, self.markup(chat_id))
+
     def send(self, text: str) -> bool:
         try:
-            self.tg.send_message(text)
+            self.msg(self.cfg.chat_id, text)
             return True
         except TelegramError as e:
             self.log(f"Не вдалося надіслати повідомлення: {e}")
@@ -143,7 +208,7 @@ class App:
         (тоді Telegram, найімовірніше, недоступний, і підписникам не надсилаємо теж)."""
         if not self.send(text):
             return False
-        self.to_subscribers(lambda cid: self.tg.send_message(text, cid))
+        self.to_subscribers(lambda cid: self.msg(cid, text))
         return True
 
     def notify_important(self, text: str) -> None:
@@ -266,8 +331,24 @@ class App:
                 else:
                     self.log(f"Не вдалося відповісти на повідомлення: {e}")
         self.ok("telegram", "Зв'язок із Telegram відновлено")
+        self.update_menu()
+
+    def update_menu(self) -> None:
+        """Реєструє меню команд у Telegram, лише якщо воно змінилось (щоб не комітити щоразу)."""
+        menus = {"default": MENU_SUBSCRIBER, "owner": MENU_OWNER, "owner_chat": self.cfg.chat_id}
+        digest = hashlib.sha256(json.dumps(menus, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+        if self.state.get("menu_version") == digest:
+            return
+        try:
+            self.tg.set_my_commands(MENU_SUBSCRIBER)
+            self.tg.set_my_commands(MENU_OWNER, {"type": "chat", "chat_id": int(self.cfg.chat_id)})
+        except (TelegramError, ValueError) as e:
+            self.log(f"Не вдалося оновити меню команд: {e}")
+            return
+        self.state["menu_version"] = digest
 
     def handle_message(self, chat_id: str, chat: dict, msg: dict, text: str) -> None:
+        text = BUTTONS.get(text, text)
         parts = text.split()
         cmd = parts[0].split("@")[0].lower()
         args = parts[1:]
@@ -278,12 +359,12 @@ class App:
                 self.handle_owner_command(cmd, args)
             elif cmd == "/stop":
                 if is_owner:
-                    self.tg.send_message("Ви власник бота, тому сповіщення приходять вам завжди. "
-                                         "Щоб вимкнути їх, зупиніть завдання на cron-job.org.", chat_id)
+                    self.msg(chat_id, "Ви власник бота, тому сповіщення приходять вам завжди. "
+                                      "Щоб вимкнути їх, зупиніть завдання на cron-job.org.")
                 else:
                     self.subs.remove(chat_id)
-                    self.tg.send_message("Ви відписалися від сповіщень. Щоб повернутися, "
-                                         "відкрийте посилання-запрошення ще раз.", chat_id)
+                    self.msg(chat_id, "Ви відписалися від сповіщень. Щоб повернутися, "
+                                      "відкрийте посилання-запрошення ще раз.", REMOVE_KEYBOARD)
             else:
                 self.handle_command(chat_id, cmd, args, HELP_OWNER if is_owner else HELP_SUBSCRIBER)
             return
@@ -293,56 +374,57 @@ class App:
             name = display_name(chat, msg)
             self.subs.add(chat_id, name, to_iso(self.now))
             self.log("Додано нового підписника")
-            self.tg.send_message("✅ Ви підписалися на сповіщення про світло.\n\n"
-                                 + self.status_text() + "\n\n" + HELP_SUBSCRIBER, chat_id)
+            self.msg(chat_id, "✅ Ви підписалися на сповіщення про світло.\n\n"
+                              + self.status_text() + "\n\n" + HELP_SUBSCRIBER)
             self.send(f"👤 Новий підписник: {name}. Усього підписників: {len(self.subs)}.")
         else:
             self.log("Повідомлення від непідписаного чату")
-            self.tg.send_message(PRIVATE_TEXT, chat_id)
+            self.msg(chat_id, PRIVATE_TEXT, REMOVE_KEYBOARD)
 
     def handle_owner_command(self, cmd: str, args: list[str]) -> None:
         owner = self.cfg.chat_id
         if cmd == "/invite":
             code = self.cfg.invite_code
             if not code:
-                self.tg.send_message("Запрошення вимкнені. Додайте на GitHub секрет INVITE_CODE "
-                                     "(8–64 символи: латинські літери, цифри, _ або -).", owner)
+                self.msg(owner, "Запрошення вимкнені. Додайте на GitHub секрет INVITE_CODE "
+                                "(8–64 символи: латинські літери, цифри, _ або -).")
                 return
             if not INVITE_RE.match(code):
-                self.tg.send_message("Секрет INVITE_CODE має містити 8–64 символи: латинські літери, "
-                                     "цифри, _ або -. Змініть його на GitHub.", owner)
+                self.msg(owner, "Секрет INVITE_CODE має містити 8–64 символи: латинські літери, "
+                                "цифри, _ або -. Змініть його на GitHub.")
                 return
             username = self.tg.get_me().get("username")
-            self.tg.send_message(
+            self.msg(
+                owner,
                 "Посилання для підписки на сповіщення:\n"
                 f"https://t.me/{username}?start={code}\n\n"
                 "Надсилайте його лише тим, кому довіряєте: підписатися зможе будь-хто, хто його має. "
                 "Щоб скасувати посилання, змініть секрет INVITE_CODE на GitHub "
-                "(наявні підписники залишаться).", owner)
+                "(наявні підписники залишаться).")
         elif cmd == "/users":
             items = self.subs.sorted()
             if not items:
-                self.tg.send_message("Підписників поки немає. Надішліть /invite, щоб отримати посилання.", owner)
+                self.msg(owner, "Підписників поки немає. Надішліть /invite, щоб отримати посилання.")
                 return
             lines = [f"{i}. {it['name']} (з {fmt_time(from_iso(it['since']), self.now)})"
                      for i, (_, it) in enumerate(items, 1)]
-            self.tg.send_message(f"Підписники ({len(items)}):\n" + "\n".join(lines)
-                                 + "\n\nВидалити: /remove <номер>", owner)
+            self.msg(owner, f"Підписники ({len(items)}):\n" + "\n".join(lines)
+                     + "\n\nВидалити: /remove <номер>")
         elif cmd == "/remove":
             items = self.subs.sorted()
             if not args or not args[0].isdigit() or not 1 <= int(args[0]) <= len(items):
-                self.tg.send_message("Вкажіть номер зі списку /users, наприклад: /remove 2", owner)
+                self.msg(owner, "Вкажіть номер зі списку /users, наприклад: /remove 2")
                 return
             chat_id, item = items[int(args[0]) - 1]
             self.subs.remove(chat_id)
-            self.tg.send_message(f"Підписника «{item['name']}» видалено.", owner)
+            self.msg(owner, f"Підписника «{item['name']}» видалено.")
             try:
-                self.tg.send_message("Власник бота відключив вам сповіщення про світло.", chat_id)
+                self.msg(chat_id, "Власник бота відключив вам сповіщення про світло.", REMOVE_KEYBOARD)
             except TelegramError:
                 pass
 
     def handle_command(self, chat_id: str, cmd: str, args: list[str], help_text: str) -> None:
-        reply = lambda t: self.tg.send_message(t, chat_id)  # noqa: E731
+        reply = lambda t: self.msg(chat_id, t)  # noqa: E731
         today = today_local(self.now)
         if cmd == "/status":
             reply(self.status_text())
@@ -395,10 +477,10 @@ class App:
             png, caption = build(history.load_events(self.events_path))
         except Exception as e:  # noqa: BLE001
             self.fail("chart", "Не вдалося побудувати графік", f"{type(e).__name__}: {e}")
-            self.tg.send_message("😕 Не вдалося побудувати графік. Спробуйте пізніше.", chat_id)
+            self.msg(chat_id, "😕 Не вдалося побудувати графік. Спробуйте пізніше.")
             return
         self.ok("chart", "Графіки знову будуються")
-        self.tg.send_photo(png, caption, chat_id)
+        self.photo(chat_id, png, caption)
 
     # ---------- 3. щоденний звіт ----------
 
@@ -416,11 +498,11 @@ class App:
             return
         caption = "📊 Щоденний звіт\n" + caption
         try:
-            self.tg.send_photo(png, caption)
+            self.photo(self.cfg.chat_id, png, caption)
         except TelegramError as e:
             self.fail("telegram", "Не вдається надіслати щоденний звіт", str(e))
             return
-        self.to_subscribers(lambda cid: self.tg.send_photo(png, caption, cid))
+        self.to_subscribers(lambda cid: self.photo(cid, png, caption))
         self.state["last_daily_report"] = day
 
     # ---------- запуск ----------

@@ -41,17 +41,24 @@ class Telegram:
     def _json(self, method: str, params: dict) -> object:
         return self._call(method, json.dumps(params).encode("utf-8"), "application/json")
 
-    def send_message(self, text: str, chat_id: str | None = None) -> None:
-        self._json("sendMessage", {
+    def send_message(self, text: str, chat_id: str | None = None, reply_markup: dict | None = None) -> None:
+        params = {
             "chat_id": chat_id or self.chat_id,
             "text": text[:4000],
             "disable_web_page_preview": True,
-        })
+        }
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        self._json("sendMessage", params)
 
-    def send_photo(self, png: bytes, caption: str = "", chat_id: str | None = None) -> None:
+    def send_photo(self, png: bytes, caption: str = "", chat_id: str | None = None,
+                   reply_markup: dict | None = None) -> None:
         boundary = uuid.uuid4().hex
         parts = []
-        for name, value in (("chat_id", chat_id or self.chat_id), ("caption", caption[:1024])):
+        fields = [("chat_id", chat_id or self.chat_id), ("caption", caption[:1024])]
+        if reply_markup:
+            fields.append(("reply_markup", json.dumps(reply_markup, ensure_ascii=False)))
+        for name, value in fields:
             parts.append(
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
             )
@@ -72,3 +79,9 @@ class Telegram:
     def get_me(self) -> dict:
         result = self._json("getMe", {})
         return result if isinstance(result, dict) else {}
+
+    def set_my_commands(self, commands: list[tuple[str, str]], scope: dict | None = None) -> None:
+        params: dict = {"commands": [{"command": c, "description": d} for c, d in commands]}
+        if scope:
+            params["scope"] = scope
+        self._json("setMyCommands", params)
