@@ -181,3 +181,7 @@ $env:ROUTER_IP="x.x.x.x"; $env:TELEGRAM_BOT_TOKEN="..."; $env:TELEGRAM_CHAT_ID="
 ```
 
 Локальний запуск змінює `data/`. Якщо репозиторій уже працює в GitHub, не комітьте ці зміни: їх перезапише історія з Actions.
+
+## Авторство
+
+Увесь код проєкту (Python-частина в `homechecker/`, Cloudflare Worker у `worker/worker.js`, workflow GitHub Actions) та ця документація написані **Claude** — ШІ-асистентом від [Anthropic](https://www.anthropic.com) — у діалозі з власником репозиторію [@Mykisman](https://github.com/Mykisman), який ставив задачі, ухвалював рішення щодо архітектури, налаштовував сервіси та тестував бота на реальному обладнанні.
