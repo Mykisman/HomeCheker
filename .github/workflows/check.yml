@@ -39,6 +39,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           INVITE_CODE: ${{ secrets.INVITE_CODE }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
           CHECK_NODES: ${{ vars.CHECK_NODES }}
           DAILY_REPORT_HOUR: ${{ vars.DAILY_REPORT_HOUR }}
         run: python -m homechecker.main

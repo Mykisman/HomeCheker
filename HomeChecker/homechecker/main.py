@@ -12,7 +12,7 @@ import re
 import sys
 import traceback
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from . import charts, checker, history
@@ -24,6 +24,7 @@ from .subscribers import Subscribers, SubscribersDecryptError
 from .telegram import Telegram, TelegramError
 from .timeutil import (fmt_duration, fmt_time, from_iso, local, now_utc, parse_day, to_iso,
                        today_local)
+from .worker import WorkerClient, WorkerError
 
 UNKNOWN_AFTER = timedelta(minutes=15)   # через скільки збою перевірки позначати "немає даних"
 REMIND_EVERY = timedelta(hours=6)       # як часто нагадувати про незниклу помилку
@@ -115,6 +116,8 @@ class Config:
     data_dir: Path
     daily_hour: int | None
     invite_code: str | None
+    worker_url: str | None = None
+    ingest_secret: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -134,6 +137,8 @@ class Config:
             data_dir=Path(os.environ.get("DATA_DIR", "data")),
             daily_hour=None if hour in ("off", "-1") else int(hour),
             invite_code=os.environ.get("INVITE_CODE", "").strip() or None,
+            worker_url=os.environ.get("WORKER_URL", "").strip() or None,
+            ingest_secret=os.environ.get("INGEST_SECRET", "").strip() or None,
         )
 
 
@@ -146,6 +151,10 @@ class App:
         self.state = state_mod.load(self.state_path)
         self.now = now_utc()
         self.failed_kinds: set[str] = set()
+        self.checked_ok = False
+        # режим Cloudflare Worker: Worker відповідає на повідомлення, ми надсилаємо йому знімки
+        self.worker = (WorkerClient(cfg.worker_url, cfg.ingest_secret)
+                       if cfg.worker_url and cfg.ingest_secret else None)
         self.subs_lost = False
         try:
             self.subs = Subscribers(cfg.token, self.state)
@@ -160,7 +169,8 @@ class App:
 
     def clean(self, text: str) -> str:
         """Прибирає IP роутера й токен бота з тексту (логи репозиторію публічні)."""
-        for secret in (self.cfg.token, self.cfg.router_ip, self.cfg.invite_code):
+        for secret in (self.cfg.token, self.cfg.router_ip, self.cfg.invite_code,
+                       self.cfg.ingest_secret, self.cfg.worker_url):
             if secret:
                 text = text.replace(secret, "***")
         return text
@@ -203,18 +213,35 @@ class App:
                 else:
                     self.log(f"Не вдалося надіслати повідомлення підписнику: {e}")
 
-    def broadcast(self, text: str) -> bool:
-        """Власнику, потім підписникам. False, якщо не вдалося надіслати власнику
-        (тоді Telegram, найімовірніше, недоступний, і підписникам не надсилаємо теж)."""
-        if not self.send(text):
+    def broadcast(self, text: str, skip_owner: bool = False) -> bool:
+        """Власнику (якщо не skip_owner), потім підписникам.
+
+        Режим Worker: розсилає Worker (у нього список підписників); False, якщо він недоступний.
+        Без Worker: False, якщо не вдалося надіслати власнику (тоді Telegram, найімовірніше,
+        недоступний, і підписникам не надсилаємо теж).
+        """
+        if self.worker:
+            try:
+                self.worker.broadcast(text=text, skip_owner=skip_owner)
+                return True
+            except WorkerError as e:
+                self.fail("worker", "Не вдається зв'язатися з Cloudflare Worker", str(e))
+                return False
+        if not skip_owner and not self.send(text):
             return False
         self.to_subscribers(lambda cid: self.msg(cid, text))
         return True
 
     def notify_important(self, text: str) -> None:
-        """Сповіщення про світло: якщо Telegram недоступний, повторимо наступного запуску."""
-        if not self.broadcast(text):
-            self.state.setdefault("pending", []).append(text)
+        """Сповіщення про світло: якщо доставка не вдалась, повторимо наступного запуску."""
+        if self.broadcast(text):
+            return
+        owner_ok = False
+        if self.worker:
+            # Worker недоступний: власнику напряму, підписникам наступного запуску
+            owner_ok = self.send(text)
+        self.state.setdefault("pending", []).append({"text": text, "skip_owner": owner_ok})
+        if not self.worker:
             self.fail("telegram", "Не вдається надіслати повідомлення в Telegram", "sendMessage не спрацював")
 
     def flush_pending(self) -> None:
@@ -224,7 +251,9 @@ class App:
                       "Список очищено: підписникам треба підписатися знову за посиланням /invite.")
         pending = self.state.get("pending") or []
         while pending:
-            if not self.broadcast(pending[0] + "\n\n(повідомлення затримане через збій Telegram)"):
+            item = pending[0] if isinstance(pending[0], dict) else {"text": pending[0], "skip_owner": False}
+            if not self.broadcast(item["text"] + "\n\n(повідомлення затримане через збій зв'язку)",
+                                  item.get("skip_owner", False)):
                 return
             pending.pop(0)
         self.state.pop("pending", None)
@@ -273,6 +302,7 @@ class App:
                 self.state["logged_status"] = UNKNOWN
             return
         self.log(f"Результат перевірки: {result}")
+        self.checked_ok = True
         self.ok("check", "Перевірка роутера знову працює")
 
         prev = self.state.get("status")
@@ -482,6 +512,73 @@ class App:
         self.ok("chart", "Графіки знову будуються")
         self.photo(chat_id, png, caption)
 
+    # ---------- 2б. знімок для Cloudflare Worker ----------
+
+    def push_snapshot(self) -> None:
+        events = history.load_events(self.events_path)
+        today = today_local(self.now)
+        charts_out: dict[str, tuple[bytes, str]] = {}
+        builders = {
+            "today": lambda: charts.day_chart(events, today, self.now),
+            "yesterday": lambda: charts.day_chart(events, today - timedelta(days=1), self.now),
+            "week": lambda: charts.week_chart(events, today, self.now),
+        }
+        # графіки минулих днів не змінюються: надсилаємо їх раз на добу
+        daily = self.state.get("days_pushed") != today.isoformat()
+        if daily:
+            for k in range(2, 8):
+                d = today - timedelta(days=k)
+                builders[f"day:{d.isoformat()}"] = lambda d=d: charts.day_chart(events, d, self.now)
+        try:
+            for key, build in builders.items():
+                charts_out[key] = build()
+        except Exception as e:  # noqa: BLE001
+            self.fail("chart", "Не вдалося побудувати графіки", f"{type(e).__name__}: {e}")
+        else:
+            self.ok("chart", "Графіки знову будуються")
+
+        st = self.state
+        check_err = st["errors"].get("check")
+        snap = {
+            "status": st.get("status"),
+            "since": st.get("since"),
+            "checked_at": to_iso(self.now) if self.checked_ok else None,
+            "run_at": to_iso(self.now),
+            "today": today.isoformat(),
+            "today_online": history.totals(history.day_segments(events, today, self.now))["online"],
+            "check_error_since": check_err["since"] if check_err else None,
+        }
+        migrate = dict(self.subs.items) if len(self.subs) else None
+        try:
+            days = self.worker.snapshot(snap, charts_out, migrate)
+        except WorkerError as e:
+            self.fail("worker", "Не вдається передати дані в Cloudflare Worker", str(e))
+            return
+        self.ok("worker", "Зв'язок із Cloudflare Worker відновлено")
+        if daily and "chart" not in self.failed_kinds:
+            st["days_pushed"] = today.isoformat()
+        if migrate:
+            # підписники тепер живуть у Worker: з публічного репозиторію їх прибираємо
+            for chat_id in list(migrate):
+                self.subs.remove(chat_id)
+            self.log("Підписників перенесено в Cloudflare Worker")
+            self.send(f"👥 Підписників ({len(migrate)}) перенесено в Cloudflare Worker.")
+
+        for day_str in days:
+            try:
+                day = date.fromisoformat(day_str)
+            except ValueError:
+                continue
+            if day > today:
+                continue
+            try:
+                png, caption = charts.day_chart(events, day, self.now)
+                self.worker.chart(day.isoformat(), png, caption)
+            except WorkerError as e:
+                self.log(f"Не вдалося передати графік за замовлений день: {self.clean(str(e))}")
+            except Exception as e:  # noqa: BLE001
+                self.fail("chart", "Не вдалося побудувати графік", f"{type(e).__name__}: {e}")
+
     # ---------- 3. щоденний звіт ----------
 
     def daily_report(self) -> None:
@@ -497,18 +594,29 @@ class App:
             self.fail("chart", "Не вдалося побудувати щоденний звіт", f"{type(e).__name__}: {e}")
             return
         caption = "📊 Щоденний звіт\n" + caption
+        if self.worker:
+            try:
+                # графік «today» Worker щойно отримав у знімку
+                self.worker.broadcast(chart="today", caption=caption)
+                self.state["last_daily_report"] = day
+                return
+            except WorkerError as e:
+                self.fail("worker", "Не вдається надіслати щоденний звіт через Cloudflare Worker", str(e))
+                # нижче: хоча б власнику напряму
         try:
             self.photo(self.cfg.chat_id, png, caption)
         except TelegramError as e:
             self.fail("telegram", "Не вдається надіслати щоденний звіт", str(e))
             return
-        self.to_subscribers(lambda cid: self.photo(cid, png, caption))
+        if not self.worker:
+            self.to_subscribers(lambda cid: self.photo(cid, png, caption))
         self.state["last_daily_report"] = day
 
     # ---------- запуск ----------
 
     def run(self) -> None:
-        for step in (self.flush_pending, self.check_power, self.process_commands, self.daily_report):
+        middle = self.push_snapshot if self.worker else self.process_commands
+        for step in (self.flush_pending, self.check_power, middle, self.daily_report):
             try:
                 step()
             except Exception as e:  # noqa: BLE001

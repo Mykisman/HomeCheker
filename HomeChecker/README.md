@@ -95,8 +95,74 @@ GitHub → репозиторій → **Settings → Secrets and variables → A
 Команди власника: `/invite` (посилання), `/users` (список), `/remove 2` (видалити за номером). Підписник може відписатися командою `/stop`. Хто заблокував бота, видаляється зі списку автоматично.
 
 - Повідомлення про збої моніторингу (⚠️/✅) приходять лише власнику.
+- З Cloudflare Worker підписники зберігаються в базі Worker, а `INVITE_CODE` береться із секретів Worker.
 - Щоб скасувати посилання, змініть `INVITE_CODE`: наявні підписники залишаться.
 - Список підписників зберігається в `data/state.json` **зашифрованим** (ключ виводиться з токена бота), тож у публічному репозиторії ніхто не побачить їхніх імен і chat_id. Якщо змінити токен бота, старий список не вдасться розшифрувати: бот повідомить про це, і підписникам треба буде підписатися знову.
+
+## Cloudflare Worker: миттєві відповіді (рекомендовано)
+
+Без Worker бот читає повідомлення лише під час перевірки, тобто раз на 5–15 хв. З Worker схема така:
+
+```
+Telegram ──(webhook, миттєво)──> Cloudflare Worker ──> відповідь за 1–2 с
+                                   ▲  (статус і графіки з останнього знімка, база D1)
+GitHub Actions (кожні 5 хв) ──знімок: стан + графіки──┘
+Cloudflare Worker (Cron, кожні 5 хв) ──запускає──> GitHub Actions
+```
+
+- кнопки й команди відповідають одразу, статус показує час останньої перевірки;
+- `/day` для дати, старшої за тиждень, готується через GitHub Actions (1–2 хв);
+- підписники зберігаються в базі Cloudflare, а не в публічному репозиторії;
+- якщо перевірки перестануть приходити понад 20 хв, Worker попередить власника;
+- Worker сам запускає перевірку кожні 5 хв, тож cron-job.org не потрібен.
+
+Усе безкоштовно (безкоштовний тариф Cloudflare, без банківської картки). Назви пунктів у панелі Cloudflare можуть трохи відрізнятися.
+
+### 1. База D1
+**Storage & Databases → D1 SQL Database → Create**, назва `homechecker`. Таблиці Worker створить сам.
+
+### 2. Worker
+1. **Compute (Workers) → Workers & Pages → Create → Start with Hello World**, назва `homechecker` → **Deploy**.
+2. **Edit code**: замініть увесь код вмістом файлу [`worker/worker.js`](../worker/worker.js) → **Deploy**.
+3. **Bindings → Add binding → D1 database**: Variable name `DB`, база `homechecker`.
+4. **Settings → Variables and Secrets → Add**:
+
+| Назва | Тип | Значення |
+|---|---|---|
+| `GITHUB_REPO` | Text | `Mykisman/HomeCheker` |
+| `TELEGRAM_BOT_TOKEN` | Secret | токен бота (той самий, що на GitHub) |
+| `TELEGRAM_CHAT_ID` | Secret | ваш chat_id (той самий, що на GitHub) |
+| `INVITE_CODE` | Secret | код запрошення (той самий, що на GitHub) |
+| `GITHUB_TOKEN` | Secret | токен GitHub для запуску workflow (той, що в cron-job.org) |
+| `INGEST_SECRET` | Secret | новий випадковий пароль для зв'язку GitHub Actions ↔ Worker (див. нижче) |
+
+   Згенерувати `INGEST_SECRET`:
+   ```powershell
+   -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 40 | ForEach-Object { [char]$_ })
+   ```
+5. **Settings → Trigger events → Add → Cron Triggers**: `*/5 * * * *`.
+6. Відкрийте адресу Worker (вигляду `https://homechecker.<ваш-піддомен>.workers.dev`): має з'явитися «HomeChecker Worker працює.»
+
+### 3. Секрети на GitHub
+Додайте секрети репозиторію: `WORKER_URL` (адреса Worker з п. 6) і `INGEST_SECRET` (те саме значення, що у Worker).
+
+### 4. Перший знімок
+**Actions → Power check → Run workflow**. Після запуску бот напише, що підписників перенесено в Cloudflare Worker (якщо вони були).
+
+### 5. Перемикання бота на Worker
+```powershell
+Invoke-RestMethod -Method Post -Uri "https://homechecker.<ваш-піддомен>.workers.dev/api/setup" -Headers @{ Authorization = "Bearer <INGEST_SECRET>" }
+```
+У відповіді має бути `ok: True` і адреса webhook. З цієї миті бот відповідає одразу.
+
+### 6. cron-job.org
+Вимкніть завдання на cron-job.org: тепер перевірку запускає Worker.
+
+### Повернутися до старої схеми
+```powershell
+Invoke-RestMethod -Method Post -Uri "https://homechecker.<ваш-піддомен>.workers.dev/api/teardown" -Headers @{ Authorization = "Bearer <INGEST_SECRET>" }
+```
+Потім видаліть на GitHub секрет `WORKER_URL` і знову увімкніть cron-job.org. Підписники залишаться в базі Worker: у старій схемі їм треба буде підписатися знову.
 
 ## Що варто знати
 

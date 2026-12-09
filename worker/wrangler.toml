@@ -1,0 +1,16 @@
+# Конфігурація для wrangler (CLI Cloudflare). Для налаштування через веб-панель
+# цей файл не потрібен: див. розділ «Cloudflare Worker» у HomeChecker/README.md.
+name = "homechecker"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+GITHUB_REPO = "Mykisman/HomeCheker"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "homechecker"
+database_id = "00000000-0000-0000-0000-000000000000"  # замініть на ID своєї бази
