@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import hmac
 import os
+import re
 import sys
 import traceback
 from dataclasses import dataclass
@@ -15,6 +17,8 @@ from . import charts, checker, history
 from . import state as state_mod
 from .checker import ONLINE, CheckServiceError
 from .history import UNKNOWN
+from .subscribers import STATE_KEY as SUBS_KEY
+from .subscribers import Subscribers, SubscribersDecryptError
 from .telegram import Telegram, TelegramError
 from .timeutil import (fmt_duration, fmt_time, from_iso, local, now_utc, parse_day, to_iso,
                        today_local)
@@ -22,15 +26,30 @@ from .timeutil import (fmt_duration, fmt_time, from_iso, local, now_utc, parse_d
 UNKNOWN_AFTER = timedelta(minutes=15)   # через скільки збою перевірки позначати "немає даних"
 REMIND_EVERY = timedelta(hours=6)       # як часто нагадувати про незниклу помилку
 
-HELP = (
+INVITE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")   # обмеження Telegram для ?start=
+
+HELP_COMMANDS = (
     "Я стежу, чи є вдома світло, і пишу, коли воно зникає та з'являється.\n\n"
     "Команди:\n"
     "/status: чи є світло зараз\n"
     "/today: графік за сьогодні\n"
     "/yesterday: графік за вчора\n"
     "/day 05.12: графік за вказаний день (також 2026-12-05)\n"
-    "/week: графік за останні 7 днів\n\n"
-    "Я перевіряю повідомлення раз на 5–15 хв, тому відповідь приходить не одразу."
+    "/week: графік за останні 7 днів\n"
+)
+HELP_NOTE = "\nЯ перевіряю повідомлення раз на 5–15 хв, тому відповідь приходить не одразу."
+HELP_SUBSCRIBER = HELP_COMMANDS + "/stop: відписатися від сповіщень\n" + HELP_NOTE
+HELP_OWNER = (
+    HELP_COMMANDS
+    + "\nКерування підписниками:\n"
+    "/invite: посилання-запрошення для підписки\n"
+    "/users: список підписників\n"
+    "/remove 2: видалити підписника за номером зі списку /users\n"
+    + HELP_NOTE
+)
+PRIVATE_TEXT = (
+    "Це приватний бот: він повідомляє, чи є світло в конкретному домі.\n"
+    "Щоб підписатися, попросіть у власника посилання-запрошення."
 )
 
 
@@ -43,6 +62,7 @@ class Config:
     nodes: list[str] | None
     data_dir: Path
     daily_hour: int | None
+    invite_code: str | None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -61,6 +81,7 @@ class Config:
             nodes=nodes or None,
             data_dir=Path(os.environ.get("DATA_DIR", "data")),
             daily_hour=None if hour in ("off", "-1") else int(hour),
+            invite_code=os.environ.get("INVITE_CODE", "").strip() or None,
         )
 
 
@@ -73,12 +94,21 @@ class App:
         self.state = state_mod.load(self.state_path)
         self.now = now_utc()
         self.failed_kinds: set[str] = set()
+        self.subs_lost = False
+        try:
+            self.subs = Subscribers(cfg.token, self.state)
+        except SubscribersDecryptError:
+            # найімовірніше, змінено токен бота: старий список уже не прочитати
+            self.state.pop(SUBS_KEY, None)
+            self.subs = Subscribers(cfg.token, self.state)
+            self.subs.dirty = True
+            self.subs_lost = True
 
     # ---------- службове ----------
 
     def clean(self, text: str) -> str:
         """Прибирає IP роутера й токен бота з тексту (логи репозиторію публічні)."""
-        for secret in (self.cfg.token, self.cfg.router_ip):
+        for secret in (self.cfg.token, self.cfg.router_ip, self.cfg.invite_code):
             if secret:
                 text = text.replace(secret, "***")
         return text
@@ -94,16 +124,42 @@ class App:
             self.log(f"Не вдалося надіслати повідомлення: {e}")
             return False
 
+    def to_subscribers(self, deliver) -> None:
+        """Викликає deliver(chat_id) для кожного підписника; хто заблокував бота, видаляється."""
+        for chat_id in self.subs.ids():
+            try:
+                deliver(chat_id)
+            except TelegramError as e:
+                if e.recipient_gone:
+                    item = self.subs.remove(chat_id) or {}
+                    self.log("Підписник недоступний (заблокував бота), видалено зі списку")
+                    self.send(f"👤 {item.get('name', 'Підписник')} заблокував бота або видалив чат, "
+                              "тому його прибрано зі списку підписників.")
+                else:
+                    self.log(f"Не вдалося надіслати повідомлення підписнику: {e}")
+
+    def broadcast(self, text: str) -> bool:
+        """Власнику, потім підписникам. False, якщо не вдалося надіслати власнику
+        (тоді Telegram, найімовірніше, недоступний, і підписникам не надсилаємо теж)."""
+        if not self.send(text):
+            return False
+        self.to_subscribers(lambda cid: self.tg.send_message(text, cid))
+        return True
+
     def notify_important(self, text: str) -> None:
         """Сповіщення про світло: якщо Telegram недоступний, повторимо наступного запуску."""
-        if not self.send(text):
+        if not self.broadcast(text):
             self.state.setdefault("pending", []).append(text)
             self.fail("telegram", "Не вдається надіслати повідомлення в Telegram", "sendMessage не спрацював")
 
     def flush_pending(self) -> None:
+        if self.subs_lost:
+            self.subs_lost = False
+            self.send("⚠️ Не вдалося розшифрувати список підписників (можливо, змінено токен бота). "
+                      "Список очищено: підписникам треба підписатися знову за посиланням /invite.")
         pending = self.state.get("pending") or []
         while pending:
-            if not self.send(pending[0] + "\n\n(повідомлення затримане через збій Telegram)"):
+            if not self.broadcast(pending[0] + "\n\n(повідомлення затримане через збій Telegram)"):
                 return
             pending.pop(0)
         self.state.pop("pending", None)
@@ -195,47 +251,122 @@ class App:
         for upd in updates:
             self.state["tg_offset"] = upd["update_id"] + 1
             msg = upd.get("message") or {}
-            chat_id = str((msg.get("chat") or {}).get("id"))
+            chat = msg.get("chat") or {}
+            chat_id = str(chat.get("id"))
             text = (msg.get("text") or "").strip()
-            if chat_id != self.cfg.chat_id:
-                self.log("Пропущено повідомлення з чужого чату")
-                continue
-            if not text:
+            if not text or not chat.get("id"):
                 continue
             try:
-                self.handle_command(text)
+                self.handle_message(chat_id, chat, msg, text)
             except TelegramError as e:
-                self.fail("telegram", "Не вдається відповісти на команду в Telegram", str(e))
+                if chat_id == self.cfg.chat_id:
+                    self.fail("telegram", "Не вдається відповісти на команду в Telegram", str(e))
+                elif e.recipient_gone:
+                    self.subs.remove(chat_id)
+                else:
+                    self.log(f"Не вдалося відповісти на повідомлення: {e}")
         self.ok("telegram", "Зв'язок із Telegram відновлено")
 
-    def handle_command(self, text: str) -> None:
+    def handle_message(self, chat_id: str, chat: dict, msg: dict, text: str) -> None:
         parts = text.split()
         cmd = parts[0].split("@")[0].lower()
         args = parts[1:]
+        is_owner = chat_id == self.cfg.chat_id
+
+        if is_owner or chat_id in self.subs:
+            if is_owner and cmd in ("/invite", "/users", "/remove"):
+                self.handle_owner_command(cmd, args)
+            elif cmd == "/stop":
+                if is_owner:
+                    self.tg.send_message("Ви власник бота, тому сповіщення приходять вам завжди. "
+                                         "Щоб вимкнути їх, зупиніть завдання на cron-job.org.", chat_id)
+                else:
+                    self.subs.remove(chat_id)
+                    self.tg.send_message("Ви відписалися від сповіщень. Щоб повернутися, "
+                                         "відкрийте посилання-запрошення ще раз.", chat_id)
+            else:
+                self.handle_command(chat_id, cmd, args, HELP_OWNER if is_owner else HELP_SUBSCRIBER)
+            return
+
+        code = self.cfg.invite_code
+        if cmd == "/start" and args and code and hmac.compare_digest(args[0].encode(), code.encode()):
+            name = display_name(chat, msg)
+            self.subs.add(chat_id, name, to_iso(self.now))
+            self.log("Додано нового підписника")
+            self.tg.send_message("✅ Ви підписалися на сповіщення про світло.\n\n"
+                                 + self.status_text() + "\n\n" + HELP_SUBSCRIBER, chat_id)
+            self.send(f"👤 Новий підписник: {name}. Усього підписників: {len(self.subs)}.")
+        else:
+            self.log("Повідомлення від непідписаного чату")
+            self.tg.send_message(PRIVATE_TEXT, chat_id)
+
+    def handle_owner_command(self, cmd: str, args: list[str]) -> None:
+        owner = self.cfg.chat_id
+        if cmd == "/invite":
+            code = self.cfg.invite_code
+            if not code:
+                self.tg.send_message("Запрошення вимкнені. Додайте на GitHub секрет INVITE_CODE "
+                                     "(8–64 символи: латинські літери, цифри, _ або -).", owner)
+                return
+            if not INVITE_RE.match(code):
+                self.tg.send_message("Секрет INVITE_CODE має містити 8–64 символи: латинські літери, "
+                                     "цифри, _ або -. Змініть його на GitHub.", owner)
+                return
+            username = self.tg.get_me().get("username")
+            self.tg.send_message(
+                "Посилання для підписки на сповіщення:\n"
+                f"https://t.me/{username}?start={code}\n\n"
+                "Надсилайте його лише тим, кому довіряєте: підписатися зможе будь-хто, хто його має. "
+                "Щоб скасувати посилання, змініть секрет INVITE_CODE на GitHub "
+                "(наявні підписники залишаться).", owner)
+        elif cmd == "/users":
+            items = self.subs.sorted()
+            if not items:
+                self.tg.send_message("Підписників поки немає. Надішліть /invite, щоб отримати посилання.", owner)
+                return
+            lines = [f"{i}. {it['name']} (з {fmt_time(from_iso(it['since']), self.now)})"
+                     for i, (_, it) in enumerate(items, 1)]
+            self.tg.send_message(f"Підписники ({len(items)}):\n" + "\n".join(lines)
+                                 + "\n\nВидалити: /remove <номер>", owner)
+        elif cmd == "/remove":
+            items = self.subs.sorted()
+            if not args or not args[0].isdigit() or not 1 <= int(args[0]) <= len(items):
+                self.tg.send_message("Вкажіть номер зі списку /users, наприклад: /remove 2", owner)
+                return
+            chat_id, item = items[int(args[0]) - 1]
+            self.subs.remove(chat_id)
+            self.tg.send_message(f"Підписника «{item['name']}» видалено.", owner)
+            try:
+                self.tg.send_message("Власник бота відключив вам сповіщення про світло.", chat_id)
+            except TelegramError:
+                pass
+
+    def handle_command(self, chat_id: str, cmd: str, args: list[str], help_text: str) -> None:
+        reply = lambda t: self.tg.send_message(t, chat_id)  # noqa: E731
         today = today_local(self.now)
         if cmd == "/status":
-            self.tg.send_message(self.status_text())
+            reply(self.status_text())
         elif cmd == "/today":
-            self.send_day(today)
+            self.send_day(today, chat_id)
         elif cmd == "/yesterday":
-            self.send_day(today - timedelta(days=1))
+            self.send_day(today - timedelta(days=1), chat_id)
         elif cmd == "/day":
             if not args:
-                self.tg.send_message("Вкажіть дату, наприклад: /day 05.12 або /day 2026-12-05")
+                reply("Вкажіть дату, наприклад: /day 05.12 або /day 2026-12-05")
                 return
             try:
                 day = parse_day(args[0], today)
             except ValueError:
-                self.tg.send_message(f"Не розумію дату «{args[0]}». Приклад: /day 05.12")
+                reply(f"Не розумію дату «{args[0]}». Приклад: /day 05.12")
                 return
             if day > today:
-                self.tg.send_message("Ця дата ще не настала 🙂")
+                reply("Ця дата ще не настала 🙂")
                 return
-            self.send_day(day)
+            self.send_day(day, chat_id)
         elif cmd == "/week":
-            self.send_chart(lambda ev: charts.week_chart(ev, today, self.now))
+            self.send_chart(lambda ev: charts.week_chart(ev, today, self.now), chat_id)
         else:
-            self.tg.send_message(HELP)
+            reply(help_text)
 
     def status_text(self) -> str:
         st = self.state
@@ -256,18 +387,18 @@ class App:
                      "тому стан може бути застарілим.")
         return text
 
-    def send_day(self, day) -> None:
-        self.send_chart(lambda ev: charts.day_chart(ev, day, self.now))
+    def send_day(self, day, chat_id: str) -> None:
+        self.send_chart(lambda ev: charts.day_chart(ev, day, self.now), chat_id)
 
-    def send_chart(self, build) -> None:
+    def send_chart(self, build, chat_id: str) -> None:
         try:
             png, caption = build(history.load_events(self.events_path))
         except Exception as e:  # noqa: BLE001
             self.fail("chart", "Не вдалося побудувати графік", f"{type(e).__name__}: {e}")
-            self.tg.send_message("😕 Не вдалося побудувати графік. Подробиці надіслано окремим повідомленням.")
+            self.tg.send_message("😕 Не вдалося побудувати графік. Спробуйте пізніше.", chat_id)
             return
         self.ok("chart", "Графіки знову будуються")
-        self.tg.send_photo(png, caption)
+        self.tg.send_photo(png, caption, chat_id)
 
     # ---------- 3. щоденний звіт ----------
 
@@ -283,11 +414,13 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.fail("chart", "Не вдалося побудувати щоденний звіт", f"{type(e).__name__}: {e}")
             return
+        caption = "📊 Щоденний звіт\n" + caption
         try:
-            self.tg.send_photo(png, "📊 Щоденний звіт\n" + caption)
+            self.tg.send_photo(png, caption)
         except TelegramError as e:
             self.fail("telegram", "Не вдається надіслати щоденний звіт", str(e))
             return
+        self.to_subscribers(lambda cid: self.tg.send_photo(png, caption, cid))
         self.state["last_daily_report"] = day
 
     # ---------- запуск ----------
@@ -301,7 +434,18 @@ class App:
                 self.fail("internal", f"Неочікувана помилка HomeChecker ({step.__name__})",
                           f"{type(e).__name__}: {e}")
         self.ok("internal", "HomeChecker знову працює без помилок")
+        self.subs.save()
         state_mod.save(self.state_path, self.state)
+
+
+def display_name(chat: dict, msg: dict) -> str:
+    if chat.get("type") != "private" and chat.get("title"):
+        return f"група «{chat['title']}»"
+    user = msg.get("from") or chat
+    name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p) or "Без імені"
+    if user.get("username"):
+        name += f" (@{user['username']})"
+    return name
 
 
 def main() -> None:

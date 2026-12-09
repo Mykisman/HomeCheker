@@ -8,7 +8,14 @@ import uuid
 
 
 class TelegramError(Exception):
-    pass
+    def __init__(self, text: str, code: int | None = None):
+        super().__init__(text)
+        self.code = code
+
+    @property
+    def recipient_gone(self) -> bool:
+        """Користувач заблокував бота, видалив акаунт або бота вилучили з групи."""
+        return self.code == 403 or (self.code == 400 and "chat not found" in str(self).lower())
 
 
 class Telegram:
@@ -24,11 +31,11 @@ class Telegram:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:300]
-            raise TelegramError(f"{method}: HTTP {e.code}: {body}") from None
+            raise TelegramError(f"{method}: HTTP {e.code}: {body}", e.code) from None
         except Exception as e:  # noqa: BLE001
             raise TelegramError(f"{method}: {type(e).__name__}: {e}") from None
         if not payload.get("ok"):
-            raise TelegramError(f"{method}: {payload.get('description')}")
+            raise TelegramError(f"{method}: {payload.get('description')}", payload.get("error_code"))
         return payload.get("result")
 
     def _json(self, method: str, params: dict) -> object:
@@ -61,3 +68,7 @@ class Telegram:
             params["offset"] = offset
         result = self._json("getUpdates", params)
         return result if isinstance(result, list) else []
+
+    def get_me(self) -> dict:
+        result = self._json("getMe", {})
+        return result if isinstance(result, dict) else {}

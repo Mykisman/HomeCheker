@@ -38,6 +38,7 @@ jobs:
           ROUTER_TCP_PORT: ${{ secrets.ROUTER_TCP_PORT }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          INVITE_CODE: ${{ secrets.INVITE_CODE }}
           CHECK_NODES: ${{ vars.CHECK_NODES }}
           DAILY_REPORT_HOUR: ${{ vars.DAILY_REPORT_HOUR }}
         run: python -m homechecker.main
