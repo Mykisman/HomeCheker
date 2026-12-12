@@ -1,12 +1,6 @@
 {
   "days_pushed": "2026-12-12",
-  "errors": {
-    "check": {
-      "last_notified": "2026-12-12T03:45:25+00:00",
-      "message": "check-host.net не відповідає: HTTPError: HTTP Error 403: Forbidden",
-      "since": "2026-12-12T03:45:25+00:00"
-    }
-  },
+  "errors": {},
   "last_daily_report": "2026-12-11",
   "logged_status": "online",
   "menu_version": "57d18827073a",
