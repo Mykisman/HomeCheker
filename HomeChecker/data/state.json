@@ -1,6 +1,12 @@
 {
-  "days_pushed": "2026-12-18",
-  "errors": {},
+  "days_pushed": "2026-12-19",
+  "errors": {
+    "check": {
+      "last_notified": "2026-12-18T22:00:25+00:00",
+      "message": "check-host.net не відповідає: TimeoutError: The read operation timed out",
+      "since": "2026-12-18T22:00:25+00:00"
+    }
+  },
   "last_daily_report": "2026-12-18",
   "logged_status": "online",
   "menu_version": "57d18827073a",
