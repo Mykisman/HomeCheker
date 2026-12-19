@@ -1,14 +1,8 @@
 {
   "days_pushed": "2026-12-19",
-  "errors": {
-    "check": {
-      "last_notified": "2026-12-19T13:30:31+00:00",
-      "message": "check-host.net не відповідає: HTTPError: HTTP Error 500: Internal Server Error",
-      "since": "2026-12-19T13:30:31+00:00"
-    }
-  },
+  "errors": {},
   "last_daily_report": "2026-12-18",
-  "logged_status": "unknown",
+  "logged_status": "online",
   "menu_version": "57d18827073a",
   "since": "2026-12-18T15:15:48+00:00",
   "status": "online",
