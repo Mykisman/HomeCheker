@@ -5,7 +5,9 @@
  *   статус і графіки беруться з останнього «знімка», який надсилає GitHub Actions;
  * - зберігає підписників і знімки в базі D1 (прив'язка DB);
  * - розсилає сповіщення, коли GitHub Actions повідомляє про зміну стану;
- * - кожні 5 хв запускає GitHub Actions (Cron Trigger) і стежить, чи приходять знімки.
+ * - кожні 5 хв запускає GitHub Actions (Cron Trigger) і стежить, чи приходять знімки;
+ * - якщо знімки надсилає домашній ноутбук (source: "laptop", щохвилини), GitHub Actions
+ *   не запускається, а сторож попереджає, коли дім перестав виходити на зв'язок.
  *
  * Секрети Worker: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, INGEST_SECRET, GITHUB_TOKEN,
  * INVITE_CODE (необов'язково). Змінна: GITHUB_REPO (напр. Mykisman/HomeCheker).
@@ -14,12 +16,17 @@
 const TZ = "Europe/Kyiv";
 const STALE_MS = 15 * 60 * 1000;      // після цього статус позначається як застарілий
 const WATCHDOG_MS = 20 * 60 * 1000;   // після цього власник отримує попередження
+const LAPTOP_STALE_MS = 3 * 60 * 1000;    // ноутбук надсилає знімок щохвилини
+const LAPTOP_WATCHDOG_MS = 5 * 60 * 1000;
 const INVITE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 // ---------- тексти, кнопки, меню ----------
 
 const BUTTONS = {
   "💡 Статус": "/status",
+  "🔋 Станція": "/station",
+  "🔌 Мережа": "/grid",
+  "⚠️ Журнал": "/journal",
   "📊 Сьогодні": "/today",
   "📅 Вчора": "/yesterday",
   "📈 Тиждень": "/week",
@@ -29,8 +36,8 @@ const BUTTONS = {
 };
 
 function keyboard(owner) {
-  const rows = [["💡 Статус", "📊 Сьогодні"], ["📅 Вчора", "📈 Тиждень"]];
-  if (owner) rows.push(["👥 Підписники", "🔗 Запрошення"]);
+  const rows = [["💡 Статус", "🔋 Станція", "🔌 Мережа"], ["📊 Сьогодні", "📅 Вчора", "📈 Тиждень"]];
+  if (owner) rows.push(["⚠️ Журнал", "👥 Підписники", "🔗 Запрошення"]);
   rows.push(["❓ Довідка"]);
   return {
     keyboard: rows.map((r) => r.map((text) => ({ text }))),
@@ -42,7 +49,9 @@ function keyboard(owner) {
 const REMOVE_KEYBOARD = { remove_keyboard: true };
 
 const MENU_COMMON = [
-  ["status", "Чи є світло зараз"],
+  ["status", "Чи є світло зараз, заряд і режим станції"],
+  ["station", "Усе про станцію"],
+  ["grid", "Мережа: напруга, споживання, відключення"],
   ["today", "Графік за сьогодні"],
   ["yesterday", "Графік за вчора"],
   ["week", "Графік за 7 днів"],
@@ -52,6 +61,7 @@ const MENU_COMMON = [
 const MENU_SUBSCRIBER = [...MENU_COMMON, ["stop", "Відписатися від сповіщень"]];
 const MENU_OWNER = [
   ...MENU_COMMON,
+  ["journal", "Журнал аварій станції й розетки"],
   ["users", "Список підписників"],
   ["invite", "Посилання-запрошення"],
   ["remove", "Видалити підписника, напр. /remove 2"],
@@ -60,20 +70,22 @@ const MENU_OWNER = [
 const HELP_COMMANDS =
   "Я стежу, чи є вдома світло, і пишу, коли воно зникає та з'являється.\n\n" +
   "Кнопки внизу та команди:\n" +
-  "💡 Статус (/status): чи є світло зараз і скільки часу\n" +
-  "📊 Сьогодні (/today): графік за сьогодні\n" +
+  "💡 Статус (/status): чи є світло, режим станції, заряд і навантаження\n" +
+  "🔋 Станція (/station): заряд, батарея, мережа, прилади, розклад\n" +
+  "🔌 Мережа (/grid): напруга, струм, споживання, останні відключення\n" +
+  "📊 Сьогодні (/today): графік за сьогодні: світло та режим станції\n" +
   "📅 Вчора (/yesterday): графік за вчора\n" +
   "📈 Тиждень (/week): графік за останні 7 днів\n" +
   "/day 05.12: графік за вказаний день (також 2026-12-05)\n" +
   "❓ Довідка (/help): ця довідка\n";
 const HELP_NOTE =
-  "\n⏱ Як це працює: на кнопки й команди я відповідаю одразу. Світло перевіряється " +
-  "приблизно раз на 5 хв, тому статус і графіки показують дані останньої перевірки " +
-  "(її час видно в статусі). Сповіщення про зміну стану приходять після перевірки, " +
-  "тобто із затримкою до 5–10 хв: час у них означає момент, коли зміну помітили.";
+  "\n⏱ Як це працює: на кнопки й команди я відповідаю одразу. Світло визначає розумна розетка " +
+  "перед станцією, дані з дому приходять щохвилини, тож сповіщення про зміну стану надходять " +
+  "за 1–2 хв. Статус також показує заряд станції та час, на який його вистачить.";
 const HELP_SUBSCRIBER = HELP_COMMANDS + "/stop: відписатися від сповіщень\n" + HELP_NOTE;
 const HELP_OWNER =
   HELP_COMMANDS +
+  "⚠️ Журнал (/journal): аварії станції й розетки за сьогодні\n" +
   "\nКерування підписниками:\n" +
   "👥 Підписники (/users): список підписників\n" +
   "🔗 Запрошення (/invite): посилання для підписки\n" +
@@ -308,7 +320,9 @@ async function statusText(env, now) {
   const icon = snap.status === "online" ? "💡 Світло є" : "🔌 Світла немає";
   let text = `${icon} з ${fmtTime(since, now)} (${fmtDuration(now - since)})`;
 
+  const laptop = snap.source === "laptop";
   const checked = snap.checked_at ? new Date(snap.checked_at) : null;
+  const received = snap.received_at ? new Date(snap.received_at) : null;
   let todayOnline = Number(snap.today_online || 0) * 1000;
   if (snap.today !== kyivDate(now)) {
     const p = kyivParts(now);
@@ -318,11 +332,29 @@ async function statusText(env, now) {
   }
   text += `\nСьогодні світло було ${fmtDuration(todayOnline)}`;
 
-  if (checked) text += `\n\n🕒 Перевірено о ${fmtTime(checked, now)}`;
-  if (snap.check_error_since) {
+  if (laptop && snap.station_text && received && now - received < LAPTOP_WATCHDOG_MS) {
+    text += `\n\n${snap.station_text}`;
+  }
+  if (checked) text += `\n\n🕒 ${laptop ? "Дані на" : "Перевірено о"} ${fmtTime(checked, now)}`;
+  if (laptop && received && now - received >= LAPTOP_STALE_MS) {
+    text += `\n⚠️ Дім не виходить на зв'язок з ${fmtTime(received, now)}: імовірно, вдома немає інтернету або вимкнувся ноутбук. Стан світла може бути застарілим.`;
+  } else if (snap.check_error_since) {
     text += `\n⚠️ Сервіс перевірки не працює з ${fmtTime(new Date(snap.check_error_since), now)}, тому стан може бути застарілим.`;
-  } else if (!checked || now - checked > STALE_MS) {
+  } else if (!laptop && (!checked || now - checked > STALE_MS)) {
     text += "\n⚠️ Перевірка давно не запускалась, тому стан може бути застарілим.";
+  }
+  return text;
+}
+
+/** Тексти /station, /grid, /journal: їх щохвилини готує ноутбук із даних панелі. */
+async function panelText(env, now, key) {
+  const snap = await getSnapshot(env);
+  if (!snap || snap.source !== "laptop") return "Ці дані надходять лише з домашнього ноутбука, а він ще не під'єднаний.";
+  const received = snap.received_at ? new Date(snap.received_at) : null;
+  const text = snap.texts && snap.texts[key];
+  if (!text) return "Даних поки немає: зачекайте хвилину.";
+  if (received && now - received >= LAPTOP_STALE_MS) {
+    return `⚠️ Дім не виходить на зв'язок з ${fmtTime(received, now)}. Останні відомі дані:\n\n${text}`;
   }
   return text;
 }
@@ -349,6 +381,8 @@ async function sendChart(env, chatId, key, markup) {
 async function handleCommand(env, now, chatId, cmd, args, markup, help) {
   const today = kyivDate(now);
   if (cmd === "/status") return sendMessage(env, chatId, await statusText(env, now), markup);
+  if (cmd === "/station") return sendMessage(env, chatId, await panelText(env, now, "station"), markup);
+  if (cmd === "/grid") return sendMessage(env, chatId, await panelText(env, now, "grid"), markup);
   if (cmd === "/today") return sendChart(env, chatId, "today", markup);
   if (cmd === "/yesterday") return sendChart(env, chatId, "yesterday", markup);
   if (cmd === "/week") return sendChart(env, chatId, "week", markup);
@@ -363,7 +397,7 @@ async function handleCommand(env, now, chatId, cmd, args, markup, help) {
     if (row) return sendPhoto(env, chatId, row.png, row.caption, markup);
     await env.DB.prepare("INSERT OR IGNORE INTO chart_requests (day, chat_id, created_at) VALUES (?, ?, ?)")
       .bind(day, chatId, now.toISOString()).run();
-    await dispatchWorkflow(env);
+    if ((await getSnapshot(env))?.source !== "laptop") await dispatchWorkflow(env);
     return sendMessage(env, chatId, `⏳ Готую графік за ${shortDate(day)}, надішлю протягом 1–2 хв.`, markup);
   }
   return sendMessage(env, chatId, help, markup);
@@ -426,6 +460,7 @@ async function handleMessage(env, now, msg) {
   if (isOwner || (await getSub(env, chatId))) {
     const kb = keyboard(isOwner);
     if (isOwner && ["/invite", "/users", "/remove"].includes(cmd)) return handleOwnerCommand(env, now, cmd, args);
+    if (isOwner && cmd === "/journal") return sendMessage(env, chatId, await panelText(env, now, "journal"), kb);
     if (cmd === "/stop") {
       if (isOwner) {
         return sendMessage(env, chatId, "Ви власник бота, тому сповіщення приходять вам завжди.", kb);
@@ -498,9 +533,12 @@ async function apiSnapshot(request, env) {
   }
   await env.DB.batch(stmts);
 
-  if (await getMeta(env, "watchdog_alerted")) {
+  const alerted = await getMeta(env, "watchdog_alerted");
+  if (alerted) {
     await delMeta(env, "watchdog_alerted");
-    await notifyOwner(env, "✅ Перевірка світла знову запускається.");
+    await notifyOwner(env, snap.source === "laptop"
+      ? `✅ Дім знову на зв'язку. Зв'язку не було ${fmtDuration(now - new Date(prev.received_at || alerted))}.`
+      : "✅ Перевірка світла знову запускається.");
   }
   const { results } = await env.DB.prepare("SELECT DISTINCT day FROM chart_requests ORDER BY day").all();
   return json({ ok: true, requests: (results || []).map((r) => r.day) });
@@ -574,8 +612,17 @@ async function watchdog(env, now) {
   const snap = await getSnapshot(env);
   if (!snap || !snap.received_at) return;
   const last = new Date(snap.received_at);
-  if (now - last < WATCHDOG_MS || (await getMeta(env, "watchdog_alerted"))) return;
+  const laptop = snap.source === "laptop";
+  if (now - last < (laptop ? LAPTOP_WATCHDOG_MS : WATCHDOG_MS) || (await getMeta(env, "watchdog_alerted"))) return;
   await setMeta(env, "watchdog_alerted", now.toISOString());
+  if (laptop) {
+    // Сам ноутбук на батареї, роутер живиться від станції: найчастіше причина — немає інтернету.
+    await notifyOwner(env,
+      `⚠️ Дім не на зв'язку з ${fmtTime(last, now)} (${fmtDuration(now - last)}). ` +
+      "Імовірно, вдома зник інтернет або вимкнувся ноутбук, тому стан світла й станції невідомий. " +
+      "Щойно зв'язок повернеться, я напишу.");
+    return;
+  }
   await notifyOwner(env,
     `⚠️ Перевірка світла не запускалась з ${fmtTime(last, now)} (${fmtDuration(now - last)}). ` +
     "Стан у статусі може бути застарілим. Перевірте вкладку Actions на GitHub і секрет GITHUB_TOKEN у Worker.");
@@ -620,6 +667,8 @@ export default {
   async scheduled(event, env, ctx) {
     const now = new Date();
     await ensureSchema(env);
-    ctx.waitUntil(Promise.allSettled([dispatchWorkflow(env), watchdog(env, now), cleanup(env, now)]));
+    // Коли дані надсилає ноутбук, GitHub Actions більше не потрібен.
+    const fromLaptop = (await getSnapshot(env))?.source === "laptop";
+    ctx.waitUntil(Promise.allSettled([fromLaptop ? null : dispatchWorkflow(env), watchdog(env, now), cleanup(env, now)]));
   },
 };

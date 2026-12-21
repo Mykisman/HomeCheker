@@ -1,0 +1,27 @@
+[Unit]
+Description=HomeChecker: Telegram-бот світла й станції
+Wants=network-online.target tsun-panel.service
+After=network-online.target tsun-panel.service
+StartLimitIntervalSec=0
+
+[Service]
+User=homechecker
+WorkingDirectory=/opt/homechecker/app
+EnvironmentFile=/opt/homechecker/secrets/env
+Environment=PANEL_URL=http://127.0.0.1:8090
+Environment=DATA_DIR=/opt/homechecker/data
+Environment=MPLCONFIGDIR=/opt/homechecker/data/.matplotlib
+Environment=HOME=/opt/homechecker/data
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/homechecker/venv/bin/python -m homechecker.main --loop 60
+Restart=always
+RestartSec=30
+# Служба може писати лише у власну папку з даними
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/homechecker/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,8 @@
 """Один запуск моніторингу: перевірка → сповіщення → команди бота → щоденний звіт.
 
 Запускається з GitHub Actions кожні ~5 хв: python -m homechecker.main
+або постійно на домашньому ноутбуці: python -m homechecker.main --loop 60
+(тоді світло й стан станції беруться з панелі TSUN Manager, див. panel.py).
 """
 from __future__ import annotations
 
@@ -10,12 +12,13 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import charts, checker, history
+from . import charts, checker, history, panel
 from . import state as state_mod
 from .checker import ONLINE, CheckServiceError
 from .history import UNKNOWN
@@ -118,10 +121,14 @@ class Config:
     invite_code: str | None
     worker_url: str | None = None
     ingest_secret: str | None = None
+    panel_url: str | None = None   # панель TSUN Manager: джерело світла замість пінгу роутера
 
     @classmethod
     def from_env(cls) -> "Config":
-        missing = [k for k in ("ROUTER_IP", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not os.environ.get(k)]
+        need = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]
+        if not os.environ.get("PANEL_URL", "").strip():
+            need.insert(0, "ROUTER_IP")
+        missing = [k for k in need if not os.environ.get(k)]
         if missing:
             print(f"Не задано змінні середовища: {', '.join(missing)}", file=sys.stderr)
             sys.exit(1)
@@ -129,7 +136,7 @@ class Config:
         nodes = [n.strip() for n in os.environ.get("CHECK_NODES", "").split(",") if n.strip()]
         hour = os.environ.get("DAILY_REPORT_HOUR", "").strip().lower() or "23"
         return cls(
-            router_ip=os.environ["ROUTER_IP"].strip(),
+            router_ip=os.environ.get("ROUTER_IP", "").strip(),
             token=os.environ["TELEGRAM_BOT_TOKEN"].strip(),
             chat_id=os.environ["TELEGRAM_CHAT_ID"].strip(),
             tcp_port=int(port) if port else None,
@@ -139,6 +146,7 @@ class Config:
             invite_code=os.environ.get("INVITE_CODE", "").strip() or None,
             worker_url=os.environ.get("WORKER_URL", "").strip() or None,
             ingest_secret=os.environ.get("INGEST_SECRET", "").strip() or None,
+            panel_url=os.environ.get("PANEL_URL", "").strip() or None,
         )
 
 
@@ -148,10 +156,13 @@ class App:
         self.tg = Telegram(cfg.token, cfg.chat_id)
         self.state_path = cfg.data_dir / "state.json"
         self.events_path = cfg.data_dir / "events.csv"
+        self.station_path = cfg.data_dir / "station.csv"   # режими станції (лише на ноутбуці)
         self.state = state_mod.load(self.state_path)
         self.now = now_utc()
         self.failed_kinds: set[str] = set()
         self.checked_ok = False
+        self.reading: panel.PanelReading | None = None   # дані панелі цього запуску
+        self.status_changed = False
         # режим Cloudflare Worker: Worker відповідає на повідомлення, ми надсилаємо йому знімки
         self.worker = (WorkerClient(cfg.worker_url, cfg.ingest_secret)
                        if cfg.worker_url and cfg.ingest_secret else None)
@@ -291,10 +302,16 @@ class App:
 
     def check_power(self) -> None:
         try:
-            result = checker.is_router_up(self.cfg.router_ip, self.cfg.tcp_port, self.cfg.nodes)
+            if self.cfg.panel_url:
+                self.reading = panel.read(self.cfg.panel_url, self.now)
+                result = self.reading.status
+            else:
+                result = checker.is_router_up(self.cfg.router_ip, self.cfg.tcp_port, self.cfg.nodes)
         except CheckServiceError as e:
-            self.fail("check", "Не вдається перевірити роутер: сервіс перевірки недоступний. "
-                               "Стан світла зараз невідомий.", str(e))
+            title = ("Не вдається дізнатися стан світла від панелі TSUN на ноутбуці. Стан світла зараз невідомий."
+                     if self.cfg.panel_url else
+                     "Не вдається перевірити роутер: сервіс перевірки недоступний. Стан світла зараз невідомий.")
+            self.fail("check", title, str(e))
             since = from_iso(self.state["errors"]["check"]["since"])
             if self.now - since >= UNKNOWN_AFTER and self.state.get("logged_status") != UNKNOWN \
                     and self.state.get("status"):
@@ -303,7 +320,7 @@ class App:
             return
         self.log(f"Результат перевірки: {result}")
         self.checked_ok = True
-        self.ok("check", "Перевірка роутера знову працює")
+        self.ok("check", "Перевірка світла знову працює" if self.cfg.panel_url else "Перевірка роутера знову працює")
 
         prev = self.state.get("status")
         was_unknown = self.state.get("logged_status") == UNKNOWN
@@ -316,24 +333,102 @@ class App:
             )
             return
         if result != prev:
-            dur = fmt_duration((self.now - from_iso(self.state["since"])).total_seconds())
-            at = local(self.now).strftime("%H:%M")
+            prev_since = from_iso(self.state["since"])
+            changed = self.change_time(prev_since)
+            dur = fmt_duration((changed - prev_since).total_seconds())
+            at = local(changed).strftime("%H:%M")
             if result == ONLINE:
                 text = f"💡 Світло з'явилося о {at}\nНе було {dur}"
             else:
                 text = f"🔌 Світло зникло о {at}\nБуло {dur}"
+            if self.reading and self.reading.battery_line:
+                text += f"\n{self.reading.battery_line}"
             if was_unknown:
                 text += "\n\n(Точний час невідомий: перевірка певний час не працювала.)"
-            self._set_status(result)
+            self._set_status(result, changed)
+            self.status_changed = True
             self.notify_important(text)
         elif self.state.get("logged_status") != result:
             # перевірка відновилась, стан той самий: закриваємо "пробіл" у журналі
             history.append_event(self.events_path, self.now, result)
             self.state["logged_status"] = result
 
-    def _set_status(self, status: str) -> None:
-        history.append_event(self.events_path, self.now, status)
-        self.state.update(status=status, since=to_iso(self.now), logged_status=status)
+    def change_time(self, prev_since):
+        """Час зміни: від розетки (точніший), якщо він правдоподібний, інакше — зараз."""
+        at = self.reading.changed_at if self.reading else None
+        if at and prev_since < at <= self.now and self.now - at < UNKNOWN_AFTER:
+            return at
+        return self.now
+
+    def _set_status(self, status: str, at=None) -> None:
+        at = at or self.now
+        history.append_event(self.events_path, at, status)
+        self.state.update(status=status, since=to_iso(at), logged_status=status)
+
+    # ---------- 1а. історія з панелі (один раз) та режим станції ----------
+
+    def station(self):
+        """Зміни режиму станції для графіків або None, якщо бот працює без панелі."""
+        return history.load_events(self.station_path) if self.cfg.panel_url else None
+
+    def panel_history(self) -> None:
+        """Перший запуск на ноутбуці: світло за розеткою замість пінгу роутера й режими станції за тиждень."""
+        if not self.cfg.panel_url or self.state.get("panel_history"):
+            return
+        try:
+            light, station = panel.history(self.cfg.panel_url)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"Історія з панелі поки недоступна: {self.clean(str(e))}")
+            return
+        if light:
+            cut = light[0][0]
+            events = [e for e in history.load_events(self.events_path) if e[0] < cut] + light
+            history.write_events(self.events_path, events)
+            last_at, last = light[-1]
+            self.state.update(status=last, since=to_iso(last_at), logged_status=last)
+        if station and not self.station_path.exists():
+            history.write_events(self.station_path, station)
+            self.state.update(station_mode=station[-1][1], station_seen=to_iso(self.now))
+        self.state["panel_history"] = to_iso(self.now)
+        self.state.pop("days_pushed", None)   # перебудувати графіки минулих днів
+        self.log(f"Історію з панелі перенесено: змін світла {len(light)}, змін режиму станції {len(station)}")
+
+    def record_station(self) -> None:
+        if not self.cfg.panel_url:
+            return
+        mode = self.reading.station_mode if self.reading else UNKNOWN
+        last = self.state.get("station_mode")
+        seen = self.state.get("station_seen")
+        if seen and last not in (None, UNKNOWN) and self.now - from_iso(seen) > timedelta(minutes=5):
+            # бот не працював: проміжок без даних, а не «той самий режим»
+            history.append_event(self.station_path, from_iso(seen) + timedelta(minutes=1), UNKNOWN)
+            last = UNKNOWN
+        if mode != last:
+            history.append_event(self.station_path, self.now, mode)
+        self.state.update(station_mode=mode, station_seen=to_iso(self.now))
+
+    # ---------- 1б. аварії станції та розетки (з журналу панелі) ----------
+
+    def station_issues(self) -> None:
+        """Нові аварії та їх усунення — лише власнику. Відключення світла тут не дублюємо."""
+        if not self.reading:
+            return
+        current = {code: i for code, i in self.reading.issues.items() if code != "outage"}
+        known = self.state.get("station_issues")
+        if known is None:
+            # перший запуск: запам'ятовуємо те, що вже триває, без повідомлень
+            self.state["station_issues"] = {c: i["title"] for c, i in current.items()}
+            return
+        for code, issue in current.items():
+            if code in known:
+                continue
+            icon = "⛔" if issue["level"] == "critical" else "⚠️"
+            detail = f" ({issue['detail']})" if issue.get("detail") else ""
+            if self.send(f"{icon} {issue['title']}{detail}\n\nПодробиці та що робити — у журналі панелі."):
+                known[code] = issue["title"]
+        for code in [c for c in known if c not in current]:
+            if self.send(f"✅ Усунено: {known[code]}"):
+                del known[code]
 
     # ---------- 2. команди бота ----------
 
@@ -476,7 +571,7 @@ class App:
                 return
             self.send_day(day, chat_id)
         elif cmd == "/week":
-            self.send_chart(lambda ev: charts.week_chart(ev, today, self.now), chat_id)
+            self.send_chart(lambda ev: charts.week_chart(ev, today, self.now, self.station()), chat_id)
         else:
             reply(help_text)
 
@@ -493,6 +588,8 @@ class App:
         events = history.load_events(self.events_path)
         t = history.totals(history.day_segments(events, today_local(self.now), self.now))
         text += f"\nСьогодні світло було {fmt_duration(t['online'])}"
+        if self.reading and self.reading.station_text:
+            text += "\n\n" + self.reading.station_text
         if "check" in st["errors"]:
             err_since = from_iso(st["errors"]["check"]["since"])
             text += (f"\n\n⚠️ Перевірка не працює з {fmt_time(err_since, self.now)}, "
@@ -500,7 +597,7 @@ class App:
         return text
 
     def send_day(self, day, chat_id: str) -> None:
-        self.send_chart(lambda ev: charts.day_chart(ev, day, self.now), chat_id)
+        self.send_chart(lambda ev: charts.day_chart(ev, day, self.now, self.station()), chat_id)
 
     def send_chart(self, build, chat_id: str) -> None:
         try:
@@ -519,16 +616,23 @@ class App:
         today = today_local(self.now)
         charts_out: dict[str, tuple[bytes, str]] = {}
         builders = {
-            "today": lambda: charts.day_chart(events, today, self.now),
-            "yesterday": lambda: charts.day_chart(events, today - timedelta(days=1), self.now),
-            "week": lambda: charts.week_chart(events, today, self.now),
+            "today": lambda: charts.day_chart(events, today, self.now, self.station()),
+            "yesterday": lambda: charts.day_chart(events, today - timedelta(days=1), self.now, self.station()),
+            "week": lambda: charts.week_chart(events, today, self.now, self.station()),
         }
+        # На ноутбуці знімок іде щохвилини, а графіки — раз на 5 хв або одразу після зміни стану:
+        # побудова графіків помітно навантажує старий процесор.
+        last_charts = self.state.get("charts_pushed_at")
+        if self.cfg.panel_url and not self.status_changed and last_charts \
+                and self.now - from_iso(last_charts) < timedelta(minutes=5) \
+                and self.state.get("days_pushed") == today.isoformat():
+            builders = {}
         # графіки минулих днів не змінюються: надсилаємо їх раз на добу
         daily = self.state.get("days_pushed") != today.isoformat()
         if daily:
             for k in range(2, 8):
                 d = today - timedelta(days=k)
-                builders[f"day:{d.isoformat()}"] = lambda d=d: charts.day_chart(events, d, self.now)
+                builders[f"day:{d.isoformat()}"] = lambda d=d: charts.day_chart(events, d, self.now, self.station())
         try:
             for key, build in builders.items():
                 charts_out[key] = build()
@@ -536,6 +640,8 @@ class App:
             self.fail("chart", "Не вдалося побудувати графіки", f"{type(e).__name__}: {e}")
         else:
             self.ok("chart", "Графіки знову будуються")
+            if builders:
+                self.state["charts_pushed_at"] = to_iso(self.now)
 
         st = self.state
         check_err = st["errors"].get("check")
@@ -548,6 +654,10 @@ class App:
             "today_online": history.totals(history.day_segments(events, today, self.now))["online"],
             "check_error_since": check_err["since"] if check_err else None,
         }
+        if self.cfg.panel_url:
+            snap["source"] = "laptop"
+            snap["station_text"] = self.reading.station_text if self.reading else None
+            snap["texts"] = self.reading.texts if self.reading else {}
         migrate = dict(self.subs.items) if len(self.subs) else None
         try:
             days = self.worker.snapshot(snap, charts_out, migrate)
@@ -572,7 +682,7 @@ class App:
             if day > today:
                 continue
             try:
-                png, caption = charts.day_chart(events, day, self.now)
+                png, caption = charts.day_chart(events, day, self.now, self.station())
                 self.worker.chart(day.isoformat(), png, caption)
             except WorkerError as e:
                 self.log(f"Не вдалося передати графік за замовлений день: {self.clean(str(e))}")
@@ -589,7 +699,7 @@ class App:
         if lt.hour < self.cfg.daily_hour or self.state.get("last_daily_report") == day:
             return
         try:
-            png, caption = charts.day_chart(history.load_events(self.events_path), lt.date(), self.now)
+            png, caption = charts.day_chart(history.load_events(self.events_path), lt.date(), self.now, self.station())
         except Exception as e:  # noqa: BLE001
             self.fail("chart", "Не вдалося побудувати щоденний звіт", f"{type(e).__name__}: {e}")
             return
@@ -616,7 +726,9 @@ class App:
 
     def run(self) -> None:
         middle = self.push_snapshot if self.worker else self.process_commands
-        for step in (self.flush_pending, self.check_power, middle, self.daily_report):
+        steps = (self.flush_pending, self.panel_history, self.check_power, self.record_station,
+                 self.station_issues, middle, self.daily_report)
+        for step in steps:
             try:
                 step()
             except Exception as e:  # noqa: BLE001
@@ -639,7 +751,18 @@ def display_name(chat: dict, msg: dict) -> str:
 
 
 def main() -> None:
-    App(Config.from_env()).run()
+    cfg = Config.from_env()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--loop":
+        # Постійна робота (ноутбук): запуск щохвилини без повторного завантаження бібліотек.
+        period = max(30, int(sys.argv[2]))
+        while True:
+            started = time.monotonic()
+            try:
+                App(cfg).run()
+            except Exception:  # noqa: BLE001
+                print(traceback.format_exc(), flush=True)
+            time.sleep(max(5.0, period - (time.monotonic() - started)))
+    App(cfg).run()
 
 
 if __name__ == "__main__":

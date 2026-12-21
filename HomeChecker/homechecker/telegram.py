@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 import uuid
@@ -24,7 +25,7 @@ class Telegram:
         self.chat_id = str(chat_id)
 
     def _call(self, method: str, data: bytes, content_type: str, timeout: float = 30) -> object:
-        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        url = f"{os.environ.get('TELEGRAM_API', 'https://api.telegram.org')}/bot{self.token}/{method}"
         req = urllib.request.Request(url, data=data, headers={"Content-Type": content_type})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:

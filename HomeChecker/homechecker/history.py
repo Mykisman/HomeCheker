@@ -87,3 +87,15 @@ def totals(segs: list[Segment]) -> dict[str, float]:
     for s in segs:
         t[s.status] = t.get(s.status, 0.0) + s.seconds
     return t
+
+
+def write_events(path: Path, events: list[tuple[datetime, str]]) -> None:
+    """Перезаписує журнал повністю (через тимчасовий файл, щоб не залишити його обірваним)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(HEADER)
+        for when, status in sorted(events, key=lambda e: e[0]):
+            w.writerow([to_iso(when), status])
+    tmp.replace(path)
