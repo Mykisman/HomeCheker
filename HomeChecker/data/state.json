@@ -1,6 +1,12 @@
 {
   "days_pushed": "2026-12-21",
-  "errors": {},
+  "errors": {
+    "worker": {
+      "last_notified": "2026-12-21T19:30:32+00:00",
+      "message": "/api/snapshot: HTTP 401: {\"ok\":false,\"error\":\"unauthorized\"}",
+      "since": "2026-12-21T19:30:32+00:00"
+    }
+  },
   "last_daily_report": "2026-12-20",
   "logged_status": "online",
   "menu_version": "57d18827073a",
