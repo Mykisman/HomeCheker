@@ -1,6 +1,12 @@
 {
   "days_pushed": "2026-12-21",
-  "errors": {},
+  "errors": {
+    "worker": {
+      "last_notified": "2026-12-21T12:35:26+00:00",
+      "message": "/api/snapshot: HTTP 500: {\"ok\":false,\"error\":\"D1_ERROR: internal error; reference = e_fPYqxG_0afad229ee69421586cb24f72b5c1425\"}",
+      "since": "2026-12-21T12:35:26+00:00"
+    }
+  },
   "last_daily_report": "2026-12-20",
   "logged_status": "online",
   "menu_version": "57d18827073a",
