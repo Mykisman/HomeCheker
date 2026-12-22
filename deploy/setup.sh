@@ -28,7 +28,8 @@ fi
 "$base/venv/bin/python" -c "import matplotlib; print('matplotlib', matplotlib.__version__)"
 
 echo "== Тести"
-(cd "$src/HomeChecker" && "$base/venv/bin/python" -m unittest discover -s tests -q) || { echo "Тести не пройшли, нічого не встановлено"; exit 1; }
+# -B: без __pycache__ від root, інакше наступне оновлення не змогло б прибрати цю папку
+(cd "$src/HomeChecker" && "$base/venv/bin/python" -B -m unittest discover -s tests -q) || { echo "Тести не пройшли, нічого не встановлено"; exit 1; }
 
 echo "== Файли"
 systemctl stop homechecker 2>/dev/null || true

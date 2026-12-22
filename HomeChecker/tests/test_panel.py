@@ -51,6 +51,12 @@ class ParseTest(unittest.TestCase):
         self.assertIn("🏠 Прилади від станції: 390 Вт", r.station_text)
         self.assertEqual(r.station_mode, panel.GRID)
 
+    def test_all_devices_load(self):
+        # Нова панель дає споживання всіх приладів (load), а не лише одного виходу (backup).
+        data = panel_state("on", energy={"soc": 87, "battery": -159, "grid": 0, "backup": 9, "load": 159})
+        self.assertIn("Прилади від станції: 159 Вт", panel.station_text(data, NOW))
+        self.assertIn("Прилади: 159 Вт", panel.station_details(data, NOW))
+
     def test_command_texts(self):
         r = panel.parse(panel_state(control={"minSoc": 10, "maxSoc": 95, "from": "00:00", "to": "00:01",
                                              "setpoint": -2500},

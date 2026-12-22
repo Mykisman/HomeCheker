@@ -158,6 +158,11 @@ def stale_line(data: dict, now: datetime) -> str | None:
 
 # ---------- тексти команд ----------
 
+def device_load(e: dict) -> float | None:
+    """Споживання всіх приладів. backup — лише один вихід станції: запасний варіант для старої версії панелі."""
+    return e["load"] if e.get("load") is not None else e.get("backup")
+
+
 def station_text(data: dict, now: datetime) -> str:
     """Блок для /status: режим, заряд, навантаження розетки й станції."""
     if not data.get("online"):
@@ -167,8 +172,8 @@ def station_text(data: dict, now: datetime) -> str:
     sock = _socket_fresh(data, now)
     if sock:
         lines.append(f"🔌 Розетка: {num(sock.get('power') or 0)} Вт, {num(sock['voltage'], 1)} В")
-    if e.get("backup") is not None:
-        lines.append(f"🏠 Прилади від станції: {num(e['backup'])} Вт")
+    if (load := device_load(e)) is not None:
+        lines.append(f"🏠 Прилади від станції: {num(load)} Вт")
     lines += issue_lines(data)
     if s := stale_line(data, now):
         lines.append(s)
@@ -202,8 +207,8 @@ def station_details(data: dict, now: datetime) -> str:
     grid = e.get("grid")
     if grid is not None:
         lines.append(f"З мережі: {num(grid)} Вт" if grid >= 0 else f"Віддає в мережу квартири: {num(-grid)} Вт")
-    if e.get("backup") is not None:
-        lines.append(f"Прилади: {num(e['backup'])} Вт")
+    if (load := device_load(e)) is not None:
+        lines.append(f"Прилади: {num(load)} Вт")
     if e.get("pv"):
         lines.append(f"Сонячні панелі: {num(e['pv'])} Вт")
     if e.get("storageOn") is False:
